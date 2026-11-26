@@ -22,7 +22,7 @@ class OllamaLoadTests(unittest.TestCase):
     def load(self, context):
         loaded = [{"name": "m:1b", "size_gb": 1, "vram_gb": 1, "context": context}]
         with mock.patch.object(models, "loaded", return_value=loaded), \
-                mock.patch.object(models.httpx, "post", side_effect=ok_load):
+                mock.patch.object(models._http, "post", side_effect=ok_load):
             models.ensure_only("m:1b")
 
     def test_a_smaller_context_than_configured_is_refused(self):
@@ -36,7 +36,7 @@ class OllamaLoadTests(unittest.TestCase):
 
     def test_loading_with_the_server_down_says_so(self):
         with mock.patch.object(models, "loaded", return_value=None), \
-                mock.patch.object(models.httpx, "post", side_effect=httpx.ConnectError("refused")):
+                mock.patch.object(models._http, "post", side_effect=httpx.ConnectError("refused")):
             with self.assertRaises(models.ModelServerDown):
                 models.ensure_only("m:1b")
 
@@ -45,11 +45,11 @@ class OllamaLoadTests(unittest.TestCase):
         for reply in [httpx.Response(200, text="<html>proxy error</html>", request=request),
                       httpx.Response(200, json={"models": [{"size": 1}]}, request=request),
                       httpx.Response(200, json=["not", "a", "dict"], request=request)]:
-            with self.subTest(reply=reply.text), mock.patch.object(models.httpx, "get", return_value=reply):
+            with self.subTest(reply=reply.text), mock.patch.object(models._http, "get", return_value=reply):
                 self.assertIsNone(models.loaded())
 
     def test_unloading_from_a_server_that_is_gone_is_not_an_error(self):
-        with mock.patch.object(models.httpx, "post", side_effect=httpx.ConnectError("refused")):
+        with mock.patch.object(models._http, "post", side_effect=httpx.ConnectError("refused")):
             models.unload("m:1b")
 
 
@@ -60,14 +60,14 @@ class RuntimeTests(unittest.TestCase):
         listing = httpx.Response(200, json={"data": [{"id": "qwen/qwen3-14b"}, {"id": "gpt-oss:20b"}]},
                                  request=httpx.Request("GET", "http://lmstudio/v1/models"))
         with mock.patch.object(config, "LLM_BASE_URL", "http://lmstudio/v1"), \
-             mock.patch.object(models.httpx, "get", return_value=listing) as get:
+             mock.patch.object(models._http, "get", return_value=listing) as get:
             self.assertEqual(models.available(), {"qwen/qwen3-14b", "gpt-oss:20b"})
         self.assertEqual(get.call_args.args[0], "http://lmstudio/v1/models")
-        with mock.patch.object(models.httpx, "get", side_effect=httpx.ConnectError("refused")):
+        with mock.patch.object(models._http, "get", side_effect=httpx.ConnectError("refused")):
             self.assertIsNone(models.available())  # unreachable
 
     def test_a_generic_server_manages_loading_itself(self):
-        with mock.patch.object(models.httpx, "post") as post, mock.patch.object(models.httpx, "get") as get:
+        with mock.patch.object(models._http, "post") as post, mock.patch.object(models._http, "get") as get:
             models.ensure_only("qwen/qwen3-14b")
             models.unload("qwen/qwen3-14b")
             self.assertIsNone(models.loaded())

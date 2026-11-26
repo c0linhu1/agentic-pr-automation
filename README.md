@@ -237,9 +237,9 @@ fails the validator (HOLD) if the prompt was cut off.
 **LM Studio, vLLM, llama.cpp** (`MODEL_RUNTIME=generic`): the server loads models itself. To keep to
 one model at a time, set it to keep only the last model it loaded (LM Studio: just-in-time loading with
 only the last loaded model kept; vLLM and llama.cpp serve one model per process). LM Studio's address is
-`http://localhost:1234/v1`.
+`http://127.0.0.1:1234/v1`.
 
-**Ollama** (`MODEL_RUNTIME=ollama`, `LLM_BASE_URL=http://localhost:11434/v1`): Vader loads one model at
+**Ollama** (`MODEL_RUNTIME=ollama`, `LLM_BASE_URL=http://127.0.0.1:11434/v1`): Vader loads one model at
 a time and refuses one loaded with less context than `LLM_CONTEXT_TOKENS`. Start Ollama (`ollama serve`),
 then pull the models:
 ```powershell

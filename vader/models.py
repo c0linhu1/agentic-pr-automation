@@ -12,6 +12,7 @@ import yaml
 from . import config
 
 TIMEOUT = httpx.Timeout(10.0, read=600.0)  # loading a large model can take minutes
+_http = httpx.Client(timeout=TIMEOUT)  # one connection kept open, not a new one for every check
 LOAD_ATTEMPTS = 2
 EFFORT_LEVELS = ("low", "medium", "high")
 DEFAULT_TEMPERATURE = 0.1
@@ -82,7 +83,7 @@ def assignments() -> dict[str, str]:
 def available() -> set[str] | None:
     """Models the server can run (pulled or downloaded), or None if it can't be reached."""
     try:
-        r = httpx.get(f"{config.LLM_BASE_URL}/models", timeout=5,
+        r = _http.get(f"{config.LLM_BASE_URL}/models", timeout=5,
                       headers={"Authorization": f"Bearer {config.LLM_API_KEY}"})
         r.raise_for_status()
         return {m["id"] for m in r.json().get("data", [])}
@@ -96,7 +97,7 @@ def loaded() -> list[dict] | None:
     if not _ollama():
         return None
     try:
-        r = httpx.get(f"{config.OLLAMA_URL}/api/ps", timeout=5)
+        r = _http.get(f"{config.OLLAMA_URL}/api/ps", timeout=5)
         r.raise_for_status()
         return [{"name": m["name"], "size_gb": round(m.get("size", 0) / 1e9, 1),
                  "vram_gb": round(m.get("size_vram", 0) / 1e9, 1), "context": m.get("context_length")}
@@ -110,7 +111,7 @@ def unload(name: str) -> None:
     if not _ollama():
         return
     try:
-        httpx.post(f"{config.OLLAMA_URL}/api/generate", json={"model": name, "keep_alive": 0}, timeout=TIMEOUT)
+        _http.post(f"{config.OLLAMA_URL}/api/generate", json={"model": name, "keep_alive": 0})
     except httpx.HTTPError:
         pass
 
@@ -131,7 +132,7 @@ def _ensure_only(name: str) -> None:
         if m["name"] != name:
             unload(m["name"])
     for attempt in range(LOAD_ATTEMPTS):
-        r = httpx.post(f"{config.OLLAMA_URL}/api/generate", json={"model": name}, timeout=TIMEOUT)
+        r = _http.post(f"{config.OLLAMA_URL}/api/generate", json={"model": name})
         if r.status_code == 404:
             raise RuntimeError(f"model {name} isn't pulled; run `ollama pull {name}`")
         # Ollama's GPU runner sometimes crashes on its first load after a restart; a retry works.

@@ -33,7 +33,7 @@ API_KEY = _env("VADER_API_KEY")
 
 # The model server
 _ollama_url = os.getenv("OLLAMA_URL", "").rstrip("/")
-LLM_BASE_URL = _env("LLM_BASE_URL", f"{_ollama_url or 'http://localhost:11434'}/v1").rstrip("/")
+LLM_BASE_URL = _env("LLM_BASE_URL", f"{_ollama_url or 'http://127.0.0.1:11434'}/v1").rstrip("/")
 MODEL_RUNTIME = _env("MODEL_RUNTIME", "generic").strip().lower()
 OLLAMA_URL = _ollama_url or LLM_BASE_URL.removesuffix("/v1")
 LLM_API_KEY = _env("LLM_API_KEY", "local")  # the OpenAI SDK requires one, even for a local server
