@@ -1,4 +1,4 @@
-"""Shared fakes for the tests: a model, a clock, an engine harness, and GitHub."""
+"""Shared fakes for the tests: a model, a clock, an engine harness, a service harness, GitHub, and PR reviews."""
 import tempfile
 import threading
 import time
@@ -9,7 +9,7 @@ from unittest import mock
 
 from vader import config
 from vader.agents import VALIDATORS
-from vader.engine import Engine, Events, Review
+from vader.engine import ASK_TASK, Engine, Events, Review
 from vader.github import GitHubPoller
 from vader.state import State
 
@@ -37,14 +37,14 @@ class FakeClock:
 
 
 class FakeModel:
-    """Stands in for the model server. Records calls; a test picks each validator's reply, and can make
-    calls take (fake) time or wait until it releases them."""
+    """Stands in for the model server. Records calls; a test picks each validator's reply (or "ask", for a
+    question), and can make calls take (fake) time or wait until it releases them."""
 
     def __init__(self, replies=None, delay=0.0, clock=None, seconds=0.0, gate=None):
         self.replies, self.delay, self.clock, self.seconds, self.gate = replies or {}, delay, clock, seconds, gate
         self.calls, self.models, self.active, self.max_active = [], [], 0, 0
         self._lock = threading.Lock()
-        self._keys = {v.instructions(): k for k, v in VALIDATORS.items()}
+        self._keys = {v.instructions(): k for k, v in VALIDATORS.items()} | {ASK_TASK: "ask"}
 
     def complete(self, model, instructions, content, **kw):
         with self._lock:
@@ -81,6 +81,8 @@ class EngineCase(unittest.TestCase):
                         prepare_model=prepare or self.loaded.append, assignments=lambda: assignments or {})
         if start:
             engine.start()
+            # The worker saves each result just after the review is done; let it finish before the temp folder goes.
+            self.addCleanup(lambda: wait_for(lambda: not engine.busy))
         return engine
 
     def finish(self, review: Review, engine: Engine | None = None, **engine_args) -> Review:
@@ -179,3 +181,56 @@ class FakeGitHub:
             return self.comment_reply
         self.comments.append((int(path.split("/")[-2]), json["body"]))
         return response(201, {"html_url": f"https://github.com{path}#c1"})
+
+
+META = {"repo": "o/r", "number": 42, "url": "https://github.com/o/r/pull/42", "pr_key": "o/r#42", "sha": SHA}
+
+
+def pr_review(**changes) -> Review:
+    """A review of FakeGitHub's PR #42 by all six validators; `changes` sets any field."""
+    r = Review(source="github", validators=list(VALIDATORS), title="Add order search", diff="+x", meta=dict(META))
+    for k, v in changes.items():
+        setattr(r, k, v)
+    return r
+
+
+def passed_review(**changes) -> Review:
+    """A finished review of PR #42 that passed."""
+    return pr_review(**{"status": "done", "verdict": "PASS", "verdict_reason": "no findings above info; no CI results",
+                        "started": 100.0, "finished": 160.0, "model": "m:1b", "diff": "", **changes})
+
+
+KEY = {"X-Vader-Key": "test-key"}
+
+
+class ServiceCase(unittest.TestCase):
+    """Vader's HTTP API on a temp state file, with a fake model, no poller, and its worker running.
+    app_with() gives a second client whose app has a (fake) poller and GitHub configured."""
+
+    def setUp(self):
+        from fastapi.testclient import TestClient
+        from vader.service import create_app
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = State(Path(self.tmp.name) / "state.json", default_model="fake:1b")
+        self.events = Events()
+        self.engine = Engine(self.state, self.events, complete=lambda *a, **k: '{"findings": []}',
+                             prepare_model=lambda m: None, assignments=dict)
+        self.client = TestClient(create_app(self.state, self.events, self.engine, poller=None,
+                                            api_key="test-key")).__enter__()
+        for patcher in [mock.patch("vader.service.models.loaded", return_value=[]),
+                        mock.patch("vader.service.models.available", return_value={"fake:1b"})]:
+            self.enterContext(patcher)
+
+    def tearDown(self):
+        self.client.__exit__(None, None, None)
+        # A review still finishing would save state.json while the folder is being deleted.
+        wait_for(lambda: not (self.engine.busy or self.engine.status()["queue"]))
+        self.tmp.cleanup()
+
+    def app_with(self, poller):
+        from fastapi.testclient import TestClient
+        from vader.service import create_app
+        for p in [mock.patch.object(config, "GITHUB_TOKEN", "t"), mock.patch.object(config, "GITHUB_REPOS", ["o/r"])]:
+            self.enterContext(p)
+        return self.enterContext(TestClient(create_app(self.state, self.events, self.engine, poller=poller,
+                                                       api_key="test-key", start_threads=False)))

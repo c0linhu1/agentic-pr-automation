@@ -1,22 +1,10 @@
 import unittest
 from unittest import mock
 
-from tests.helpers import PASSED, SHA, FakeGitHub, response, use_github
+from tests.helpers import META, PASSED, SHA, FakeGitHub, passed_review, response, use_github
 from vader import config, report
-from vader.agents import VALIDATORS
 from vader.engine import Events, Review
 from vader.github import GitHubPoller
-
-
-def passed_review(**changes) -> Review:
-    r = Review(source="github", validators=list(VALIDATORS), title="Add order search",
-               meta={"repo": "o/r", "number": 42, "sha": SHA, "pr_key": "o/r#42",
-                     "url": "https://github.com/o/r/pull/42"})
-    r.status, r.verdict, r.verdict_reason = "done", "PASS", "no findings above info; no CI results"
-    r.started, r.finished, r.model = 100.0, 160.0, "m:1b"
-    for k, v in changes.items():
-        setattr(r, k, v)
-    return r
 
 
 class AutoMergeTests(unittest.TestCase):
@@ -207,6 +195,82 @@ class MergeReportTests(unittest.TestCase):
         merged = passed_review(merge={"status": "merged", "branch": "staging", "message": "Merged into `staging`."})
         self.assertIn("🔀 Merged into `staging`", report.markdown(merged))
         self.assertNotIn("Merged", report.markdown(passed_review()))
+
+
+class PersonMergeTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch("vader.github.time.sleep"))
+        self.state = mock.Mock()
+        self.state.recent.return_value = []
+        self.engine = mock.Mock()
+        self.engine.is_pending.return_value = False
+        self.poller = GitHubPoller(self.state, Events(), self.engine)
+        use_github(self)
+
+    def reviewed(self, **changes):
+        self.state.recent.return_value = [passed_review(**changes).record()]
+
+    def merge(self, confirm=None):
+        return self.poller.merge_by_person("o/r", 42, "Ada", confirm)
+
+    def test_a_clean_pass_merges_at_once_into_the_branch_the_pr_targets(self):
+        self.reviewed()
+        r = self.merge()
+        self.assertEqual((r["status"], r["base"]), ("merged", "staging"))
+        self.assertEqual(self.gh.merges, [("/repos/o/r/pulls/42/merge", {"sha": SHA, "merge_method": "merge"})])
+        (number, body), = self.gh.comments
+        self.assertEqual(number, 42)
+        self.assertIn("Merged into `staging` by Ada from Slack, Vader's review passed it.", body)
+
+    def test_an_unreviewed_commit_asks_first_then_merges_once_confirmed(self):
+        r = self.merge()
+        self.assertEqual((r["status"], r["sha"], self.gh.merges), ("confirm", SHA, []))
+        self.assertEqual(r["warnings"], ["Vader hasn't reviewed this commit."])
+        r = self.merge(confirm=SHA)
+        self.assertEqual(r["status"], "merged")
+        self.assertIn("after reading these warnings: Vader hasn't reviewed this commit.", self.gh.comments[0][1])
+
+    def test_findings_and_other_problems_are_listed_before_merging(self):
+        review = passed_review(verdict="MINOR", verdict_reason="0 medium and 1 low finding(s)", results=[
+            {"validator": "qa", "findings": [{"severity": "low", "description": "puts aren't checked"},
+                                             {"severity": "info", "description": "fyi"}]}])
+        self.state.recent.return_value = [review.record()]
+        self.gh.checks = [{"name": "build-test", "status": "completed", "conclusion": "failure"}]
+        self.gh.behind_by = 2
+        r = self.merge()
+        self.assertEqual(r["status"], "confirm")
+        self.assertEqual(r["warnings"], ["Vader's review gave *MINOR*: 0 medium and 1 low finding(s).",
+                                         "CI failed: build-test.",
+                                         "It's 2 commit(s) behind `staging`, so CI and the review never saw it "
+                                         "together with them."])
+        self.assertEqual([f["description"] for f in r["findings"]], ["puts aren't checked"])  # not the info one
+
+    def test_confirming_an_older_commit_asks_again(self):
+        self.reviewed(meta=dict(META, sha="old0000"))
+        r = self.merge(confirm="old0000")
+        self.assertEqual((r["status"], self.gh.merges), ("confirm", []))
+        self.assertIn("Its last review was of an older commit, `old0000`.", r["warnings"][0])
+
+    def test_prs_github_cant_merge_are_refused_without_asking(self):
+        for change, why in [({"draft": True}, "it's a draft"), ({"mergeable": False}, "has merge conflicts"),
+                            ({"state": "closed"}, "the PR is closed"), ({"merged": True}, "already merged")]:
+            with self.subTest(why):
+                self.gh = FakeGitHub()
+                self.gh.pr.update(change)
+                r = self.merge(confirm=SHA)
+                self.assertEqual(r["status"], "refused")
+                self.assertIn(why, r["message"])
+                self.assertEqual(self.gh.merges, [])
+
+    def test_a_push_during_the_merge_is_refused(self):
+        self.reviewed()
+        self.gh.merge_reply = response(409, {"message": "Head branch was modified"})
+        self.assertIn("a new commit was pushed", self.merge()["message"])
+
+    def test_dry_runs_post_nothing(self):
+        with mock.patch.object(config, "AUTO_MERGE_BRANCH", "staging"):
+            self.poller.finish(passed_review(dry=True))
+        self.assertEqual((self.gh.merges, self.gh.comments), ([], []))
 
 
 if __name__ == "__main__":

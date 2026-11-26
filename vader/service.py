@@ -19,6 +19,7 @@ from .state import State
 log = logging.getLogger("vader")
 
 STOPPED = "Vader is stopped; nothing new is accepted until it's started"
+MAX_QUESTION_CHARS = 2000
 
 
 class ControlBody(BaseModel):
@@ -47,6 +48,24 @@ class PrBody(BaseModel):
     ref: str                              # "42", "#42", "owner/repo#42", or the PR's URL
     validators: list[str] | None = None   # default: all six
     reply_to: dict | None = None
+    dry: bool = False                     # review only: no merge and no PR comment
+
+
+class QuestionBody(BaseModel):
+    ref: str       # as for PrBody
+    question: str
+    reply_to: dict | None = None
+
+
+class CancelBody(BaseModel):
+    target: str  # a review id, or a PR ref as for PrBody
+    by: str      # who cancelled it, as front-ends should show it
+
+
+class MergeBody(BaseModel):
+    ref: str
+    by: str                    # who is merging, for the PR comment
+    confirm: str | None = None  # the commit the person saw the warnings for
 
 
 class ReplyToBody(BaseModel):
@@ -141,6 +160,12 @@ def create_app(state: State, events: Events, engine: Engine, poller: GitHubPolle
         except Stopped:
             raise HTTPException(409, STOPPED) from None
 
+    def pr_ref(ref: str) -> tuple[str, int]:
+        try:
+            return parse_pr_ref(ref, config.GITHUB_REPOS[0] if config.GITHUB_REPOS else None)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+
     @app.post("/reviews/pr", dependencies=auth)
     def submit_pr(body: PrBody):
         """Review one specific GitHub PR: Vader fetches it, so front-ends never touch GitHub."""
@@ -149,16 +174,37 @@ def create_app(state: State, events: Events, engine: Engine, poller: GitHubPolle
         keys = validator_keys(body.validators)
         if not state.enabled:  # checked before fetching, so a stopped Vader doesn't call GitHub
             raise HTTPException(409, STOPPED)
+        repo, number = pr_ref(body.ref)
         try:
-            repo, number = parse_pr_ref(body.ref, config.GITHUB_REPOS[0] if config.GITHUB_REPOS else None)
             review = poller.review_for_pr(repo, number)
-        except ValueError as e:
-            raise HTTPException(400, str(e)) from None
         except LookupError as e:
             raise HTTPException(404, str(e)) from None
         except httpx.HTTPError as e:
             raise HTTPException(502, f"couldn't fetch the PR from GitHub: {e}") from None
-        review.source, review.validators, review.reply_to = "slack", keys, body.reply_to
+        review.source, review.validators, review.reply_to, review.dry = "slack", keys, body.reply_to, body.dry
+        position = queue(review)
+        return {"id": review.id, "position": position, "title": review.title, "meta": review.meta}
+
+    @app.post("/questions/pr", dependencies=auth)
+    def ask_pr(body: QuestionBody):
+        """A person's question about one GitHub PR, answered from its code. Nothing goes to GitHub."""
+        question = body.question.strip()
+        if not question:
+            raise HTTPException(400, "ask a question about the PR")
+        if len(question) > MAX_QUESTION_CHARS:
+            raise HTTPException(400, f"keep the question under {MAX_QUESTION_CHARS} characters")
+        if poller is None or not config.GITHUB_TOKEN:
+            raise HTTPException(400, "GitHub isn't configured on Vader (GITHUB_TOKEN in .env.vader)")
+        if not state.enabled:
+            raise HTTPException(409, STOPPED)
+        repo, number = pr_ref(body.ref)
+        try:
+            review = poller.review_for_pr(repo, number)
+        except LookupError as e:
+            raise HTTPException(404, str(e)) from None
+        except httpx.HTTPError as e:
+            raise HTTPException(502, f"couldn't fetch the PR from GitHub: {e}") from None
+        review.source, review.validators, review.reply_to, review.question = "slack", [], body.reply_to, question
         position = queue(review)
         return {"id": review.id, "position": position, "title": review.title, "meta": review.meta}
 
@@ -174,6 +220,48 @@ def create_app(state: State, events: Events, engine: Engine, poller: GitHubPolle
         if not review.diff:
             raise HTTPException(400, "no diff to review (give a DIFF: section or paste a diff)")
         return {"id": review.id, "position": queue(review)}
+
+    @app.post("/reviews/cancel", dependencies=auth)
+    def cancel(body: CancelBody):
+        target = body.target.strip()
+        if engine.get(target):
+            def matches(r):
+                return r.id == target
+        else:
+            repo, number = pr_ref(target)
+
+            def matches(r):
+                return r.meta.get("repo") == repo and r.meta.get("number") == number
+        found = engine.cancel(matches, body.by)
+        if not found:
+            raise HTTPException(404, f"no queued or running review matches `{target}`")
+        return {"cancelled": [{"id": r.id, "title": r.title, "pr": r.pr, "running": r.status == "running"}
+                              for r in found]}
+
+    @app.get("/recent", dependencies=auth)
+    def recent(ref: str = "", limit: int = 5):
+        """The latest finished reviews, newest first; only one PR's with `ref`. Kept across restarts."""
+        if ref:
+            repo, number = pr_ref(ref)
+            records = state.recent(f"{repo}#{number}")
+        else:
+            records = state.recent()
+        return {"reviews": records[:max(1, min(limit, 20))]}
+
+    @app.post("/merge", dependencies=auth)
+    def merge(body: MergeBody):
+        """A person merges a PR into the branch it targets; see GitHubPoller.merge_by_person."""
+        if poller is None or not config.GITHUB_TOKEN:
+            raise HTTPException(400, "GitHub isn't configured on Vader (GITHUB_TOKEN in .env.vader)")
+        if not state.enabled:
+            raise HTTPException(409, STOPPED)
+        repo, number = pr_ref(body.ref)
+        try:
+            return poller.merge_by_person(repo, number, body.by, body.confirm)
+        except LookupError as e:
+            raise HTTPException(404, str(e)) from None
+        except httpx.HTTPError as e:
+            raise HTTPException(502, f"couldn't reach GitHub: {e}") from None
 
     @app.get("/reviews/{review_id}", dependencies=auth)
     def get_review(review_id: str):

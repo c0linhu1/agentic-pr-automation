@@ -1,6 +1,6 @@
 """Vader's saved state, so a restart doesn't reset anything: on/off, automation, the active model,
-which PR commits have already been reviewed (and which were held for findings), and how far closing
-linked issues has got.
+which PR commits have already been reviewed (and which were held for findings), how far closing
+linked issues has got, and the results of the latest reviews.
 One JSON file, written atomically (temp file, then rename)."""
 import json
 import os
@@ -9,14 +9,17 @@ from pathlib import Path
 
 # issues_synced: repo -> closed_at of the newest closed PR whose linked issues were handled
 # held: pr_key -> {"sha", "reason"} for a commit a review held or blocked for its findings
-DEFAULTS = {"enabled": True, "automation": False, "model": None, "reviewed": {}, "issues_synced": {}, "held": {}}
+# recent: the latest finished reviews, newest last (see Review.record)
+DEFAULTS = {"enabled": True, "automation": False, "model": None, "reviewed": {}, "issues_synced": {}, "held": {},
+            "recent": []}
+KEEP_RECENT = 50
 
 
 class State:
     def __init__(self, path: Path, default_model: str | None = None):
         self._path = path
         self._lock = threading.Lock()
-        self._data = dict(DEFAULTS, reviewed={}, issues_synced={}, held={})
+        self._data = dict(DEFAULTS, reviewed={}, issues_synced={}, held={}, recent=[])
         if path.exists():
             try:
                 self._data.update(json.loads(path.read_text(encoding="utf-8")))
@@ -66,6 +69,17 @@ class State:
         with self._lock:
             self._data["issues_synced"][repo] = closed_at
             self._save()
+
+    def add_recent(self, record: dict) -> None:
+        with self._lock:
+            self._data["recent"] = (self._data["recent"] + [record])[-KEEP_RECENT:]
+            self._save()
+
+    def recent(self, pr_key: str | None = None) -> list[dict]:
+        """The latest finished reviews, newest first; only this PR's when pr_key is given."""
+        with self._lock:
+            records = list(reversed(self._data["recent"]))
+        return [r for r in records if pr_key is None or r.get("pr_key") == pr_key]
 
     def _save(self) -> None:
         tmp = self._path.with_suffix(".tmp")

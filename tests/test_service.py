@@ -1,41 +1,14 @@
-import tempfile
 import threading
-import time
 import unittest
-from pathlib import Path
 from unittest import mock
 
-from fastapi.testclient import TestClient
-
-from tests.helpers import wait_for
+from tests.helpers import KEY, SHA, ServiceCase, passed_review, pr_review, wait_for
 from vader import config
-from vader.engine import Engine, Events, Review
+from vader.engine import Review
 from vader.github import parse_pr_ref
-from vader.service import create_app
-from vader.state import State
-
-KEY = {"X-Vader-Key": "test-key"}
 
 
-class ServiceTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state = State(Path(self.tmp.name) / "state.json", default_model="fake:1b")
-        self.events = Events()
-        self.engine = Engine(self.state, self.events, complete=lambda *a, **k: '{"findings": []}',
-                             prepare_model=lambda m: None, assignments=dict)
-        app = create_app(self.state, self.events, self.engine, poller=None, api_key="test-key")
-        self.client = TestClient(app).__enter__()
-        for patcher in [mock.patch("vader.service.models.loaded", return_value=[]),
-                        mock.patch("vader.service.models.available", return_value={"fake:1b"})]:
-            self.enterContext(patcher)
-
-    def tearDown(self):
-        self.client.__exit__(None, None, None)
-        # A review still finishing would save state.json while the folder is being deleted.
-        wait_for(lambda: not (self.engine.busy or self.engine.status()["queue"]))
-        self.tmp.cleanup()
-
+class ServiceTests(ServiceCase):
     def test_requests_without_the_key_are_refused(self):
         self.assertEqual(self.client.get("/status").status_code, 401)
         self.assertEqual(self.client.get("/status", headers={"X-Vader-Key": "wrong"}).status_code, 401)
@@ -74,11 +47,7 @@ class ServiceTests(unittest.TestCase):
             source="github", validators=[], title="Add order search", diff="+x",
             meta={"repo": "o/r", "number": 8, "url": "https://github.com/o/r/pull/8", "author": "me",
                   "pr_key": "o/r#8", "sha": "abc"})
-        app = create_app(self.state, self.events, self.engine, poller=fake_poller, api_key="test-key",
-                         start_threads=False)
-        with mock.patch.object(config, "GITHUB_TOKEN", "t"), mock.patch.object(config, "GITHUB_REPOS", ["o/r"]), \
-             TestClient(app) as client:
-            r = client.post("/reviews/pr", json={"ref": "#8", "validators": ["qa"]}, headers=KEY)
+        r = self.app_with(fake_poller).post("/reviews/pr", json={"ref": "#8", "validators": ["qa"]}, headers=KEY)
         self.assertEqual(r.status_code, 200, r.text)
         fake_poller.review_for_pr.assert_called_once_with("o/r", 8)
         review = self.engine.get(r.json()["id"])
@@ -128,8 +97,7 @@ class ServiceTests(unittest.TestCase):
             r = self.client.post("/reviews", json={"text": "+x", "validators": ["qa"]}, headers=KEY)
             review_id = r.json()["id"]
             self.assertTrue(wait_for(lambda: self.engine.busy))  # the worker has picked it up...
-            time.sleep(0.1)
-            self.assertEqual(order, ["gpt-oss:20b"])  # ...but doesn't load until the switch has
+            self.assertFalse(wait_for(lambda: len(order) > 1, timeout=0.1))  # ...but doesn't load until the switch has
             release.set()
             self.assertTrue(wait_for(lambda: self.engine.get(review_id).status == "done"))
         self.assertEqual((order, max(overlaps)), (["gpt-oss:20b", "gpt-oss:20b"], 1))
@@ -152,6 +120,58 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(review.reply_to, thread)
         self.assertEqual(self.client.post("/reviews/nope/reply-to", json={"reply_to": thread},
                                           headers=KEY).status_code, 404)
+
+
+class CommandEndpointTests(ServiceCase):
+    """Dry runs, cancelling, the latest results, merging by a person, and questions."""
+
+    def test_dry_flag_reaches_the_review(self):
+        fake = mock.Mock()
+        fake.review_for_pr.return_value = pr_review(validators=[])
+        r = self.app_with(fake).post("/reviews/pr", json={"ref": "42", "dry": True}, headers=KEY)
+        self.assertTrue(self.engine.get(r.json()["id"]).dry)
+
+    def test_cancel_by_review_id_or_pr(self):
+        self.state.set(enabled=False)  # keep them queued
+        for review in (pr_review(), Review(source="slack", validators=["qa"], diff="+y")):
+            self.engine._queue.append(review)
+            self.engine._reviews[review.id] = review
+        pasted = list(self.engine._reviews.values())[1]
+        with mock.patch.object(config, "GITHUB_REPOS", ["o/r"]):
+            by_pr = self.client.post("/reviews/cancel", json={"target": "#42", "by": "<@U1>"}, headers=KEY)
+            missing = self.client.post("/reviews/cancel", json={"target": "43", "by": "<@U1>"}, headers=KEY)
+        by_id = self.client.post("/reviews/cancel", json={"target": pasted.id, "by": "<@U1>"}, headers=KEY)
+        self.assertEqual(by_pr.json()["cancelled"][0]["pr"]["number"], 42)
+        self.assertEqual(by_id.json()["cancelled"][0]["id"], pasted.id)
+        self.assertEqual(missing.status_code, 404)
+
+    def test_recent_results(self):
+        self.state.add_recent(passed_review().record())
+        self.state.add_recent(dict(passed_review().record(), pr_key="o/r#43", id="other"))
+        with mock.patch.object(config, "GITHUB_REPOS", ["o/r"]):
+            one = self.client.get("/recent", params={"ref": "42"}, headers=KEY).json()["reviews"]
+        every = self.client.get("/recent", headers=KEY).json()["reviews"]
+        self.assertEqual(([r["pr_key"] for r in one], [r["id"] for r in every][0]), (["o/r#42"], "other"))
+
+    def test_merge_goes_to_the_poller_and_not_while_stopped(self):
+        fake = mock.Mock()
+        fake.merge_by_person.return_value = {"status": "merged", "message": "Merged"}
+        client = self.app_with(fake)
+        r = client.post("/merge", json={"ref": "42", "by": "Ada", "confirm": SHA}, headers=KEY)
+        self.assertEqual(r.json()["status"], "merged")
+        fake.merge_by_person.assert_called_once_with("o/r", 42, "Ada", SHA)
+        self.state.set(enabled=False)
+        self.assertEqual(client.post("/merge", json={"ref": "42", "by": "Ada"}, headers=KEY).status_code, 409)
+
+    def test_questions_are_queued_and_empty_ones_refused(self):
+        fake = mock.Mock()
+        fake.review_for_pr.return_value = pr_review(validators=["qa"])
+        client = self.app_with(fake)
+        self.assertEqual(client.post("/questions/pr", json={"ref": "42", "question": "  "},
+                                     headers=KEY).status_code, 400)
+        r = client.post("/questions/pr", json={"ref": "42", "question": "Is the cache ever cleared?"}, headers=KEY)
+        review = self.engine.get(r.json()["id"])
+        self.assertEqual((review.question, review.validators), ("Is the cache ever cleared?", []))
 
 
 class PrRefTests(unittest.TestCase):

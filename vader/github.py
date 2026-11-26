@@ -16,7 +16,7 @@ from . import config, models, report
 from .agents import VALIDATORS
 from .decision import PASS
 from .diffs import FileDiff, split_files
-from .engine import Engine, Events, Review, Stopped
+from .engine import Engine, Events, Review, Stopped, ci_status
 from .skips import filter_files, generated_source_changed, has_generated_banner, needs_person, unsafe_skips
 from .state import State
 
@@ -286,7 +286,8 @@ class GitHubPoller:
             self.events.add("pr_comment_failed", review=review.summary(),
                             error=f"GitHub returned {r.status_code}: {r.text[:200]}")
         else:
-            self.events.add("pr_comment_posted", review=review.summary(), url=r.json().get("html_url"))
+            review.comment_url = r.json().get("html_url")
+            self.events.add("pr_comment_posted", review=review.summary(), url=review.comment_url)
 
     def attach_ci(self, review: Review) -> None:
         """Add the PR commit's CI check runs just before the review runs; on any error, no CI."""
@@ -326,6 +327,8 @@ class GitHubPoller:
         if review.unavailable:  # it saw nothing: no PR comment, and the poller tries again after a pause
             if review.meta.get("pr_key"):
                 self._retry_at[(review.meta["pr_key"], review.meta["sha"])] = time.time() + RETRY_UNAVAILABLE_SECONDS
+            return
+        if review.dry or review.question:  # review only, or an answer: nothing goes to GitHub
             return
         self.merge_if_passed(review)
         self.comment_on_pr(review)
@@ -500,6 +503,98 @@ class GitHubPoller:
                               "\"Contents: Read and write\" and \"Pull requests: Read and write\" on this repo "
                               "(or set AUTO_MERGE_BRANCH= to turn merging off).")
         return "failed", f"Couldn't merge into `{branch}`: GitHub said {reason or r.status_code}."
+
+    def merge_by_person(self, repo: str, number: int, by: str, confirm: str | None = None) -> dict:
+        """A person merging a PR into the branch it targets. Anything they should know first (no review
+        of this commit, what its review found, CI, the branch being behind) comes back as warnings with
+        the commit they're about, and the PR is merged only when they confirm that same commit.
+        Returns {"status": merged | confirm | refused | failed, "message", ...}."""
+        pr_key = f"{repo}#{number}"
+        with self._client() as gh:
+            r = gh.get(f"/repos/{repo}/pulls/{number}")
+            if r.status_code == 404:
+                raise LookupError(f"{pr_key} wasn't found (or the token can't see it)")
+            r.raise_for_status()
+            pr = self._pr_for_merge(gh, repo, number)
+            base, sha = pr["base"]["ref"], pr["head"]["sha"]
+            url = pr.get("html_url") or f"https://github.com/{repo}/pull/{number}"
+            about = {"pr": {"repo": repo, "number": number, "url": url}, "title": pr["title"],
+                     "base": base, "sha": sha}
+
+            def refused(message: str) -> dict:
+                return {"status": "refused", "message": message, **about}
+
+            if pr.get("merged"):
+                return refused("it's already merged.")
+            if pr["state"] != "open":
+                return refused("the PR is closed.")
+            if pr.get("draft"):
+                return refused("it's a draft. Mark it ready for review on GitHub first.")
+            if pr.get("mergeable") is False:
+                return refused(f"`{pr['head']['ref']}` has merge conflicts with `{base}`. Fix them and push first.")
+
+            warnings, findings = self._merge_warnings(gh, repo, pr_key, base, sha)
+            if warnings and confirm != sha:
+                return {"status": "confirm", "warnings": warnings, "findings": findings, **about}
+
+            m = gh.put(f"/repos/{repo}/pulls/{number}/merge", json={"sha": sha, "merge_method": "merge"})
+            if m.status_code == 409:
+                return refused("a new commit was pushed just now. Run the merge again to see it.")
+            if m.status_code == 405:
+                try:
+                    why = m.json().get("message") or "not mergeable"
+                except ValueError:
+                    why = "not mergeable"
+                return refused(f"GitHub won't merge it: {why}.")
+            if m.status_code in (401, 403, 404):
+                return {"status": "failed", "message": f"GitHub refused ({m.status_code}). The token needs "
+                        "\"Contents: Read and write\" and \"Pull requests: Read and write\" on this repo.", **about}
+            m.raise_for_status()
+            merged = m.json().get("sha", "")[:7]
+            note = ("after reading these warnings: " + " ".join(warnings)) if warnings else "Vader's review passed it."
+            c = gh.post(f"/repos/{repo}/issues/{number}/comments",
+                        json={"body": f"Merged into `{base}` by {by} from Slack, {note}"})
+            if c.status_code >= 400:
+                log.warning("merged %s but couldn't comment (%s)", pr_key, c.status_code)
+        log.info("%s merged %s into %s", by, pr_key, base)
+        return {"status": "merged", "message": f"Merged into `{base}` ({merged}).", "warnings": warnings, **about}
+
+    def _merge_warnings(self, gh: httpx.Client, repo: str, pr_key: str, base: str,
+                        sha: str) -> tuple[list[str], list[dict]]:
+        """What a person should know before merging this commit, and its review's findings above info."""
+        warnings: list[str] = []
+        records = self.state.recent(pr_key)
+        last = next((r for r in records if r.get("sha") == sha), None)
+        if self.engine.is_pending(pr_key, sha):
+            warnings.append("Vader is reviewing this commit right now, or has it queued.")
+        if last is None:
+            older = f" Its last review was of an older commit, `{records[0]['sha'][:7]}`." if records else ""
+            warnings.append(f"Vader hasn't reviewed this commit.{older}")
+            findings = []
+        else:
+            findings = [f for f in last["findings"] if f["severity"] != "info"]
+            if last["verdict"] != PASS:
+                warnings.append(f"Vader's review gave *{last['verdict']}*: {last['reason']}.")
+            if set(last["validators"]) != set(VALIDATORS):
+                warnings.append(f"That review ran only {', '.join(last['validators'])}.")
+        runs = self._check_runs(gh, repo, sha)
+        ci = ci_status(runs)
+        if runs is None:
+            warnings.append("CI results couldn't be read.")
+        elif not runs:
+            warnings.append("No CI checks ran on this commit.")
+        elif ci == "failed":
+            failed = [c["name"] for c in runs if c["conclusion"] not in ("success", "skipped", "neutral")]
+            warnings.append(f"CI failed: {', '.join(failed[:5])}.")
+        elif ci is None:
+            warnings.append("CI hasn't finished yet.")
+        behind = self._behind_by(gh, repo, base, sha)
+        if behind is None:
+            warnings.append(f"Couldn't check whether it's up to date with `{base}`.")
+        elif behind:
+            warnings.append(f"It's {behind} commit(s) behind `{base}`, so CI and the review never saw it together "
+                            "with them.")
+        return warnings, findings
 
     @staticmethod
     def _pr_for_merge(gh: httpx.Client, repo: str, number: int) -> dict:

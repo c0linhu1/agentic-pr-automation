@@ -34,6 +34,28 @@ VERIFY_TASK = ("Another reviewer reported the finding below about this change. C
                "code shows the finding is wrong or doesn't support it, and \"confirmed\" only if the code "
                "clearly shows the problem. Give the reason in one or two sentences.\n\nFinding: ")
 
+ASK_TASK = ("A person looking at this change has a question about it. Answer it from the code below: the DIFF, "
+            "and the CONTEXT when it is given. Be specific: name the functions, files, and lines, and give a "
+            "concrete input where it matters. If the code shown can't answer it (the answer depends on code "
+            "that isn't here), say what you would need to see instead of guessing. Keep it short: a few "
+            "sentences or a short list. In `references`, quote the lines your answer relies on, copied "
+            "character for character, one to three lines each; a quote that isn't in the code is left out.")
+ANSWER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "answer": {"type": "string"},
+        "references": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"file": {"type": ["string", "null"]}, "line": {"type": ["integer", "null"]},
+                           "evidence": {"type": "string"}},
+            "required": ["file", "line", "evidence"],
+            "additionalProperties": False,
+        }},
+    },
+    "required": ["answer", "references"],
+    "additionalProperties": False,
+}
+
 SECTION = re.compile(r"^(TITLE|TICKET|DESCRIPTION|DIFF):[ \t]*", re.M)
 
 
@@ -78,6 +100,11 @@ class Review:
     merge: dict | None = None  # {"status": merged|conflict|skipped|failed, "branch", "message"} after a PASS
     test_layout: str = ""  # the TESTS line: which kinds of code the repo has tests for (PR reviews)
     unavailable: bool = False  # the model server couldn't be reached, so nothing was reviewed (tried again)
+    dry: bool = False  # review only: no merge, no PR comment, and the poller still sees the commit as new
+    comment_url: str | None = None  # the PR comment with the report, once posted
+    cancelled_by: str | None = None  # who cancelled it; a running review stops before its next validator
+    question: str = ""  # set for a person's question about the change: answered instead of reviewed
+    answer: dict | None = None  # {"text", "references", "unverified", "error"} once answered
     context: dict[str, str] = field(default_factory=dict, repr=False)  # path -> full file after the change
     _parts: list[list[FileDiff]] = field(default_factory=list, repr=False)
     _calls_done: int = field(default=0, repr=False)
@@ -87,11 +114,12 @@ class Review:
 
     @property
     def ci_status(self) -> str | None:
-        """passed, failed, or None (no CI results, or still running)."""
-        if not self.ci or any(c["status"] != "completed" for c in self.ci):
-            return None
-        bad = {"failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"}
-        return "failed" if any(c["conclusion"] in bad for c in self.ci) else "passed"
+        return ci_status(self.ci)
+
+    @property
+    def pr(self) -> dict | None:
+        m = self.meta
+        return {"repo": m["repo"], "number": m["number"], "url": m.get("url")} if m.get("number") else None
 
     def ci_line(self) -> str:
         if self.ci is None:
@@ -135,6 +163,18 @@ class Review:
             context = "CONTEXT (the changed files in full, after the change; for reading only):\n" + context
         return "\n\n".join(x for x in [self.header(), note, context, f"DIFF:\n{diff}"] if x)
 
+    def record(self) -> dict:
+        """What's kept of a finished review after it leaves memory: for `/vader last` and `/vader merge`."""
+        found = sorted(((r["validator"], f) for r in self.results for f in r["findings"]),
+                       key=lambda vf: SEVERITIES.index(vf[1]["severity"]))
+        return {"id": self.id, "title": self.title, "source": self.source, "pr": self.pr,
+                "pr_key": self.meta.get("pr_key"), "sha": self.meta.get("sha"), "verdict": self.verdict,
+                "reason": self.verdict_reason, "validators": self.validators, "dry": self.dry,
+                "findings": [{"validator": v, "severity": f["severity"], "description": f["description"][:300],
+                              "file": f.get("file"), "line": f.get("line")} for v, f in found[:10]],
+                "findings_total": len(found), "comment_url": self.comment_url, "merge": self.merge,
+                "finished": self.finished}
+
     def summary(self) -> dict:
         """A snapshot without the large text fields (events keep it as it was at that moment)."""
         skip = {"diff", "description", "ticket", "context", "_parts", "_calls_done", "_served", "_server_down", "_code"}
@@ -164,8 +204,20 @@ class Events:
             return self._items[-1]["seq"] if self._items else 0
 
 
+def ci_status(runs: list[dict] | None) -> str | None:
+    """passed, failed, or None (no CI results, or still running)."""
+    if not runs or any(c["status"] != "completed" for c in runs):
+        return None
+    bad = {"failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"}
+    return "failed" if any(c["conclusion"] in bad for c in runs) else "passed"
+
+
 class Stopped(Exception):
     """Vader is stopped and isn't accepting reviews."""
+
+
+class Cancelled(Exception):
+    """Someone cancelled the review while it was running."""
 
 
 class Engine:
@@ -193,7 +245,7 @@ class Engine:
         if not self.state.enabled:
             raise Stopped()
         unknown = [v for v in review.validators if v not in VALIDATORS]
-        if unknown or not review.validators:
+        if unknown or not (review.validators or review.question):
             raise ValueError(f"unknown validators: {unknown}")
         with self._cv:
             self._queue.append(review)
@@ -211,6 +263,21 @@ class Engine:
             return
         for review_id in [r.id for r in self._reviews.values() if r.status == "done"][:extra]:
             del self._reviews[review_id]
+
+    def cancel(self, matches: Callable[[Review], bool], by: str) -> list[Review]:
+        """Cancel the queued and running reviews that match. A queued one is dropped now; the running one
+        stops before its next validator (a model call can't be interrupted). Nothing is merged or posted."""
+        with self._cv:
+            dropped = [r for r in self._queue if matches(r)]
+            for r in dropped:
+                self._queue.remove(r)
+                r.status, r.finished, r.cancelled_by = "cancelled", time.time(), by
+            running = self._running if self._running and matches(self._running) else None
+            if running:
+                running.cancelled_by = by
+        for r in dropped:
+            self.events.add("review_cancelled", review=r.summary(), by=by, was_running=False)
+        return dropped + ([running] if running else [])
 
     def get(self, review_id: str) -> Review | None:
         return self._reviews.get(review_id)
@@ -233,12 +300,14 @@ class Engine:
             running, queued = self._running, list(self._queue)
         return {
             "running": None if not running else {
-                "id": running.id, "title": running.title, "source": running.source,
+                "id": running.id, "title": running.title, "source": running.source, "pr": running.pr,
+                "dry": running.dry, "question": bool(running.question),
                 "model": running.models.get((running.current or "").split(" ")[0], running.model),
                 "current": running.current, "done": len(running.results), "total": len(running.validators),
                 "parts": running.parts, "estimate_s": running.estimate_s,
                 "elapsed_s": round(time.time() - (running.started or time.time()))},
-            "queue": [{"id": r.id, "title": r.title, "source": r.source} for r in queued],
+            "queue": [{"id": r.id, "title": r.title, "source": r.source, "pr": r.pr, "dry": r.dry,
+                       "question": bool(r.question)} for r in queued],
         }
 
     def _work(self) -> None:
@@ -263,28 +332,46 @@ class Engine:
             self._last_model = model
 
     def _process(self, review: Review) -> None:
-        """Run one review to the end whatever happens, then hand it to on_done."""
+        """Run one review to the end whatever happens, hand it to on_done, then save its result.
+        It counts as running until all of that is done."""
         try:
-            self._run(review)
-        except Exception:  # noqa: BLE001 - the worker must survive anything
-            log.exception("review %s crashed", review.id)
-            review.verdict, review.verdict_reason = HOLD, "Vader crashed during the review; see its log"
-            self._finish(review)
+            try:
+                self._run(review)
+            except Cancelled:
+                review.status, review.finished, review.current = "cancelled", time.time(), None
+                review.diff, review.context, review._parts, review._code = "", {}, [], {}
+                self.events.add("review_cancelled", review=review.summary(), by=review.cancelled_by,
+                                was_running=True)
+            except Exception as e:  # noqa: BLE001 - the worker must survive anything
+                log.exception("review %s crashed", review.id)
+                if review.question:
+                    self._answered(review, [], [], 0, [f"Vader crashed while answering: {e}"])
+                    return
+                review.verdict, review.verdict_reason = HOLD, "Vader crashed during the review; see its log"
+                self._finish(review)
+            if review.status == "done" and not review.question:  # an answer merges and posts nothing
+                self._after(review)
         finally:
             with self._cv:
                 self._running = None
-        if self.on_done and review.status == "done":
+
+    def _after(self, review: Review) -> None:
+        if self.on_done:
             try:
                 self.on_done(review)
             except Exception:  # noqa: BLE001 - reporting must never stop the queue
                 log.exception("on_done hook failed for review %s", review.id)
+        try:
+            self.state.add_recent(review.record())  # after on_done, so it has the merge and the comment link
+        except Exception:  # noqa: BLE001
+            log.exception("couldn't save the result of review %s", review.id)
 
     def _plan(self, review: Review) -> None:
         """Drop files nobody should review and split the rest into parts that fit the context."""
         kept, review.skipped_files = filter_files(split_files(review.diff))
         review.files = [f.path for f in kept]
         review.parts = 1
-        longest_skill = max(len(VALIDATORS[k].instructions()) for k in review.validators)
+        longest_skill = max([len(VALIDATORS[k].instructions()) for k in review.validators] or [len(ASK_TASK)])
 
         def budget() -> int:
             # In characters, at llm.py's characters-per-token estimate.
@@ -327,6 +414,9 @@ class Engine:
         assigned = self._assignments()
         review.models = {key: assigned.get(key, review.model) for key in review.validators}
         self._plan(review)
+        if review.question:
+            self._answer(review)
+            return
         self.events.add("review_started", review=review.summary())
 
         groups: dict[str, list[str]] = {}  # model -> its validators, in the order requested
@@ -337,6 +427,8 @@ class Engine:
 
         deadline = self._deadline(review)
         for model in order:
+            if review.cancelled_by:
+                raise Cancelled()
             keys = groups[model]
             load_error = None
             if not review._parts:
@@ -367,6 +459,49 @@ class Engine:
             review.verdict_reason += "; Vader couldn't reach the model server, so nothing was reviewed"
         self._finish(review)
 
+    def _answer(self, review: Review) -> None:
+        """Answer a person's question from the same code a review sees, part by part for a large PR. The
+        answer's quotes are checked like findings' quotes: ones not in the code are left out and counted."""
+        model, texts, refs, unverified, errors = review.model, [], [], 0, []
+        if not review._parts:
+            errors.append("nothing to look at: every file was generated, a lockfile, or binary")
+        else:
+            try:
+                self._prepare(model)
+                self._last_model = model
+            except Exception as e:  # noqa: BLE001
+                self._last_model = None
+                errors.append(f"model {model} couldn't be loaded: {e}")
+        for i in range(review.parts if not errors else 0):
+            if review.cancelled_by:
+                raise Cancelled()
+            review.current = "answering" if review.parts == 1 else f"answering (part {i + 1}/{review.parts})"
+            label = "" if review.parts == 1 else f"Part {i + 1}: "
+            try:
+                reply = json.loads(self._complete(model, ASK_TASK, f"{review.prompt(i)}\n\nQUESTION: {review.question}",
+                                                  schema=ANSWER_SCHEMA))
+            except (llm.LlmError, ValueError) as e:
+                errors.append(f"{label}{e}")
+                continue
+            if text := str(reply.get("answer") or "").strip():
+                texts.append(label + text)
+            for ref in reply.get("references") or []:
+                if not isinstance(ref, dict):
+                    continue
+                if ground(ref, review._code):
+                    unverified += 1
+                else:
+                    refs.append({k: ref.get(k) for k in ("file", "line", "evidence")})
+        self._answered(review, texts, refs, unverified, errors)
+
+    def _answered(self, review: Review, texts: list[str], refs: list[dict], unverified: int,
+                  errors: list[str]) -> None:
+        review.answer = {"text": "\n\n".join(texts), "references": refs[:10], "unverified": unverified,
+                         "error": "; ".join(errors) or None}
+        review.status, review.finished, review.current = "done", time.time(), None
+        review.diff, review.context, review._parts, review._code = "", {}, [], {}
+        self.events.add("question_answered", review=review.summary())
+
     def _finish(self, review: Review) -> None:
         review.status, review.finished = "done", time.time()
         review.diff, review.context, review._parts, review._code = "", {}, [], {}  # free the code
@@ -379,7 +514,7 @@ class Engine:
         key = review.meta.get("pr_key")
         if not key or review.unavailable:
             return
-        if set(review.validators) == set(VALIDATORS):
+        if set(review.validators) == set(VALIDATORS) and not review.dry:
             self.state.mark_reviewed(key, review.meta["sha"])
         serious = [f for r in review.results for f in r["findings"] if f["severity"] in ("critical", "high")]
         if review.verdict in (BLOCK, HOLD) and serious:
@@ -412,6 +547,8 @@ class Engine:
             self._report(review, run)
 
     def _run_part(self, model: str, key: str, review: Review, i: int, run: dict) -> None:
+        if review.cancelled_by:
+            raise Cancelled()
         review.current = key if review.parts == 1 else f"{key} (part {i + 1}/{review.parts})"
         result, label = run["result"], "" if review.parts == 1 else f"part {i + 1}: "
         answered, errors = 0, []

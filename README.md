@@ -95,7 +95,8 @@ Skills are re-read for every review, so editing a `SKILL.md` takes effect withou
 ## Slack commands
 
 ```
-/vader help
+/vader help                         a short summary
+/vader commands                     every command, one line each
 /vader status                       on/off, automation, auto-merge, model, what's running, the queue
 /vader stop | start                 kill switch (a running review finishes; queued ones wait)
 /vader auto on | off                automatic PR reviews from GitHub
@@ -103,10 +104,25 @@ Skills are re-read for every review, so editing a `SKILL.md` takes effect withou
 /vader model <name>                 switch the active model (not while a review runs)
 /vader pr <number or PR link>       one GitHub PR, all six validators (Vader fetches it;
                                     works with automation off; add a validator name for just one)
+/vader pr <number> dry              review only: no merge and no PR comment, and automation still
+                                    reviews the commit later
+/vader cancel <number or id>        drop a queued review, or stop the running one before its next validator
+/vader last [number]                the latest verdicts, or one PR's with its findings (kept across restarts)
+/vader merge <number>               merge the PR into the branch it targets (see below)
+/vader ask <number> <question>      ask about a PR's code (one part of it, or a problem you suspect);
+                                    answered in a thread with the lines it relies on, whose quotes are
+                                    checked against the code; nothing goes to GitHub
 /vader review <input>               all six validators on pasted input
 /vader run <validator> <input>      one validator (aliases: logic, integrity, tests, perf)
 @Vader <any of the above>           same, replies in a thread
 ```
+
+`/vader merge` is for a person's decision, such as merging a MINOR or HOLD after reading the findings.
+Only the Slack users in `VADER_MERGERS` (in `.env.slack`) can run it. If Vader hasn't reviewed the PR's
+current commit, or its review found something, or CI failed, isn't finished, or the branch is behind,
+it lists all of that and asks you to confirm with `/vader merge <number> yes` within 10 minutes. A
+clean PASS merges at once. A draft, a closed PR, or one with conflicts is refused. The PR comment says
+who merged it, and linked issues are closed as for any merge.
 
 Input is a bare diff, or labeled sections (Shift+Enter for new lines):
 ```
@@ -204,10 +220,12 @@ Each program has its own file (both are gitignored; see `.env.example`):
 | File | Holds |
 |---|---|
 | `.env.vader` | `VADER_API_KEY`, model server URL and runtime, context limits, GitHub token and repos |
-| `.env.slack` | Slack tokens, `VADER_URL`, the same `VADER_API_KEY`, `SLACK_NOTIFY_CHANNEL` |
+| `.env.slack` | Slack tokens, `VADER_URL`, the same `VADER_API_KEY`, `SLACK_NOTIFY_CHANNEL`, `VADER_MERGERS` |
 
 `SLACK_NOTIFY_CHANNEL` is the channel **ID** where automatic PR reviews and alerts are posted
-(channel name → View channel details → bottom of the About tab).
+(channel name → View channel details → bottom of the About tab). `VADER_MERGERS` lists the Slack
+user IDs allowed to run `/vader merge` (your profile → ⋮ → Copy member ID); empty means nobody.
+Running `/vader merge` without being listed shows your ID.
 
 ### 3. Model server
 Any OpenAI-compatible server works. Set `LLM_BASE_URL` in `.env.vader` and make every model

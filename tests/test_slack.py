@@ -4,6 +4,7 @@ import httpx
 
 from slack_bot import fmt
 from slack_bot.vader_client import VaderClient, VaderError
+from tests.helpers import passed_review, pr_review
 
 
 class SlackTextTests(unittest.TestCase):
@@ -70,6 +71,17 @@ class StatusTests(unittest.TestCase):
         self.assertIn("`m` (4.8 GB)", self.status(loaded=[{"name": "m", "size_gb": 4.8}],
                                                   model_server={"reachable": True}))
 
+    def test_the_running_and_queued_reviews_name_their_pr(self):
+        pr = {"repo": "o/r", "number": 42, "url": "https://github.com/o/r/pull/42"}
+        running = {"id": "a1", "title": "Add search", "pr": pr, "done": 2, "total": 6, "current": "qa",
+                   "elapsed_s": 60, "estimate_s": None}
+        text = self.status(loaded=[], running=running, queue=[
+            {"id": "b2", "title": "Fix totals", "source": "github", "pr": dict(pr, number=43, url=None)},
+            {"id": "c3", "title": "", "source": "slack", "pr": None}])
+        self.assertIn("Reviewing <https://github.com/o/r/pull/42|o/r#42> _Add search_: 2/6", text)
+        self.assertIn("• o/r#43 _Fix totals_ (github)", text)
+        self.assertIn("• _c3_ (slack)", text)
+
     def test_auto_merge_and_issue_closing(self):
         self.assertIn("Auto-merge: PASS → `staging` · Closing linked issues: on",
                       self.status(loaded=[], auto_merge="staging", close_issues=True))
@@ -90,6 +102,33 @@ class VaderClientTests(unittest.TestCase):
             with self.subTest(status=reply.status_code), self.assertRaisesRegex(VaderError, says):
                 self.client(reply).status()
         self.assertEqual(self.client(httpx.Response(200, json={"enabled": True})).status(), {"enabled": True})
+
+
+class CommandFormatTests(unittest.TestCase):
+    """`/vader last`, a dry run's verdict, and `/vader ask`'s answer."""
+
+    def test_last_shows_one_prs_findings(self):
+        review = passed_review(verdict="MINOR", verdict_reason="1 low finding(s)", comment_url="https://c",
+                               results=[{"validator": "qa", "findings": [{"severity": "low", "description": "d",
+                                                                          "file": "t.py", "line": 3}]}])
+        text = fmt.recent([review.record()], "42")
+        self.assertIn("*MINOR*", text)
+        self.assertIn("<https://c|report>", text)
+        self.assertIn("`t.py:3`: d", text)
+
+    def test_the_verdict_says_when_it_was_a_dry_run(self):
+        review = passed_review(dry=True).summary()
+        self.assertIn("Dry run: nothing was merged or posted to GitHub.", fmt.verdict(review))
+
+    def test_the_answer_shows_the_code_it_relies_on(self):
+        review = pr_review(question="Can two labels read the same?", model="m:1b", started=1.0, finished=31.0,
+                           answer={"text": "Yes.", "references": [{"file": "src/ticks.ts", "line": 2,
+                                                                     "evidence": "label = v.toFixed(0);"}],
+                                   "unverified": 1, "error": None})
+        text = fmt.answer(review.summary())
+        self.assertIn("> Can two labels read the same?\nYes.", text)
+        self.assertIn("`src/ticks.ts:2`: `label = v.toFixed(0);`", text)
+        self.assertIn("1 quote(s) that weren't in the code were left out", text)
 
 
 if __name__ == "__main__":

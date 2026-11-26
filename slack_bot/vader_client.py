@@ -49,8 +49,21 @@ class VaderClient:
     def submit(self, text: str, validators: list[str] | None, reply_to: dict) -> dict:
         return self._call("POST", "/reviews", json={"text": text, "validators": validators, "reply_to": reply_to})
 
-    def submit_pr(self, ref: str, validators: list[str] | None, reply_to: dict) -> dict:
-        return self._call("POST", "/reviews/pr", json={"ref": ref, "validators": validators, "reply_to": reply_to})
+    def submit_pr(self, ref: str, validators: list[str] | None, reply_to: dict, dry: bool = False) -> dict:
+        return self._call("POST", "/reviews/pr",
+                          json={"ref": ref, "validators": validators, "reply_to": reply_to, "dry": dry})
+
+    def ask_pr(self, ref: str, question: str, reply_to: dict) -> dict:
+        return self._call("POST", "/questions/pr", json={"ref": ref, "question": question, "reply_to": reply_to})
+
+    def cancel(self, target: str, by: str) -> dict:
+        return self._call("POST", "/reviews/cancel", json={"target": target, "by": by})
+
+    def recent(self, ref: str = "", limit: int = 5) -> dict:
+        return self._call("GET", "/recent", params={"ref": ref, "limit": limit})
+
+    def merge(self, ref: str, by: str, confirm: str | None = None) -> dict:
+        return self._call("POST", "/merge", json={"ref": ref, "by": by, "confirm": confirm})
 
     def set_reply_to(self, review_id: str, reply_to: dict) -> None:
         self._call("POST", f"/reviews/{review_id}/reply-to", json={"reply_to": reply_to})

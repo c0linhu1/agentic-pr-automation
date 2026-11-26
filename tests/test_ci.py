@@ -1,7 +1,7 @@
 import unittest
 from unittest import mock
 
-from tests.helpers import EngineCase, use_github
+from tests.helpers import EngineCase, pr_review, use_github
 from vader.engine import Events, Review
 from vader.github import GitHubPoller
 
@@ -40,14 +40,14 @@ class CiInVerdictTests(EngineCase):
 class AttachCiTests(unittest.TestCase):
     def test_reads_check_runs_for_the_commit(self):
         use_github(self).checks = [{"name": "build-test", "status": "completed", "conclusion": "success", "extra": 1}]
-        review = Review(source="github", validators=["qa"], meta={"repo": "o/r", "sha": "abc", "pr_key": "o/r#42"})
+        review = pr_review(validators=["qa"])
         GitHubPoller(mock.Mock(), Events(), mock.Mock()).attach_ci(review)
         self.assertEqual(review.ci, [run("build-test", "success")])
 
     def test_a_failure_past_the_first_page_is_still_seen(self):
         # A big matrix build: the one failing check is number 150, on GitHub's second page.
         use_github(self).checks = [run(f"job {i}", "success") for i in range(149)] + [run("job 149", "failure")]
-        review = Review(source="github", validators=["qa"], meta={"repo": "o/r", "sha": "abc", "pr_key": "o/r#42"})
+        review = pr_review(validators=["qa"])
         GitHubPoller(mock.Mock(), Events(), mock.Mock()).attach_ci(review)
         self.assertEqual((len(review.ci), review.ci_status), (150, "failed"))
         with mock.patch("vader.github.CHECK_RUN_PAGES", 1), self.assertLogs("vader.github", "WARNING"):

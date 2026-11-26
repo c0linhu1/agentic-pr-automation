@@ -4,7 +4,7 @@ import threading
 import unittest
 from unittest import mock
 
-from tests.helpers import EngineCase, FakeClock, FakeModel, wait_for
+from tests.helpers import META, SHA, EngineCase, FakeClock, FakeModel, pr_review, wait_for
 from vader import config, llm, models
 from vader.agents import VALIDATORS
 from vader.engine import VERIFY_TASK, Review, Stopped, merge_findings, parse_sections
@@ -244,6 +244,20 @@ class QueueTests(EngineCase):
         kinds = [e["type"] for e in self.events.since(0) if e.get("review", {}).get("id") == reviews[2].id]
         self.assertEqual(kinds, ["review_queued", "review_started", "validator_done", "validator_done", "review_done"])
 
+    def test_status_names_the_pr_of_the_running_and_queued_reviews(self):
+        gate = threading.Event()
+        engine = self.engine(FakeModel(gate=gate).complete, start=True)
+        running = pr_review(validators=["qa"])
+        pasted = Review(source="slack", validators=["qa"], diff="+y")
+        engine.submit(running)
+        engine.submit(pasted)
+        self.assertTrue(wait_for(lambda: running.status == "running"))
+        s = engine.status()
+        gate.set()
+        self.assertTrue(wait_for(lambda: pasted.status == "done"))
+        self.assertEqual(s["running"]["pr"], {"repo": "o/r", "number": 42, "url": "https://github.com/o/r/pull/42"})
+        self.assertEqual([q["pr"] for q in s["queue"]], [None])
+
     def test_stop_lets_the_running_review_finish_and_holds_the_rest_until_start(self):
         gate = threading.Event()  # model calls wait here until the test lets them go
         engine = self.engine(FakeModel(gate=gate).complete, start=True)
@@ -380,6 +394,101 @@ class DuplicateFindingTests(unittest.TestCase):
                     {"severity": "medium", "category": "missing-tests", "file": "src/A.cs", "line": None,
                      "description": "Total() has no test"}]
         self.assertEqual(len(merge_findings(findings)), 2)
+
+
+class DryRunCancelAndRecordTests(EngineCase):
+    def test_a_dry_run_is_kept_but_leaves_the_commit_for_the_poller(self):
+        done = []
+        engine = self.engine()
+        engine.on_done = done.append
+        self.finish(pr_review(dry=True), engine)
+        self.assertIsNone(self.state.reviewed_sha("o/r#42"))  # automation still reviews (and merges) it later
+        self.assertEqual(len(done), 1)  # on_done decides what a dry run skips
+        record, = self.state.recent("o/r#42")
+        self.assertEqual((record["dry"], record["sha"], record["verdict"]), (True, SHA, "PASS"))
+
+    def test_the_record_has_the_comment_link_and_the_worst_findings_first(self):
+        fake = FakeModel(replies={
+            "qa": json.dumps({"findings": [{"severity": "low", "description": "qa nit"}]}),
+            "security": json.dumps({"findings": [{"severity": "critical", "description": "injection"}]})})
+        engine = self.engine(fake.complete)
+        engine.on_done = lambda r: setattr(r, "comment_url", "https://github.com/o/r/pull/42#c1")
+        self.finish(pr_review(validators=["qa", "security"]), engine)
+        record, = self.state.recent()
+        self.assertEqual(record["comment_url"], "https://github.com/o/r/pull/42#c1")
+        self.assertEqual([(f["validator"], f["severity"]) for f in record["findings"]],
+                         [("security", "critical"), ("qa", "low")])
+
+    def test_cancelling_a_queued_review_drops_it(self):
+        gate = threading.Event()
+        engine = self.engine(FakeModel(gate=gate).complete, start=True)
+        running, waiting = pr_review(validators=["qa"]), pr_review(validators=["qa"], meta=dict(META, number=43))
+        engine.submit(running)
+        engine.submit(waiting)
+        self.assertTrue(wait_for(lambda: running.status == "running"))
+        found = engine.cancel(lambda r: r.meta["number"] == 43, "<@U1>")
+        gate.set()
+        self.assertEqual((found, waiting.status, waiting.cancelled_by), ([waiting], "cancelled", "<@U1>"))
+        self.assertTrue(wait_for(lambda: running.status == "done"))
+        self.assertEqual([r["id"] for r in self.state.recent()], [running.id])  # cancelled reviews aren't kept
+        event, = [e for e in self.events.since(0) if e["type"] == "review_cancelled"]
+        self.assertFalse(event["was_running"])
+
+    def test_cancelling_the_running_review_stops_it_before_its_next_validator(self):
+        gate, done = threading.Event(), []
+        fake = FakeModel(gate=gate)
+        engine = self.engine(fake.complete, start=True)
+        engine.on_done = done.append
+        review = pr_review()
+        engine.submit(review)
+        self.assertTrue(wait_for(lambda: fake.max_active))  # the first validator is asking
+        engine.cancel(lambda r: r.id == review.id, "<@U1>")
+        gate.set()
+        self.assertTrue(wait_for(lambda: review.status == "cancelled"))
+        self.assertTrue(wait_for(lambda: not engine.busy))
+        self.assertEqual(len(review.results), 1)  # the validator already asking finished; no others started
+        self.assertEqual((done, self.state.recent(), self.state.reviewed_sha("o/r#42")), ([], [], None))
+        event, = [e for e in self.events.since(0) if e["type"] == "review_cancelled"]
+        self.assertTrue(event["was_running"])
+
+
+TICKS = "--- a/src/ticks.ts\n+++ b/src/ticks.ts\n@@ -0,0 +1,2 @@\n+const step = 0.5;\n+label = v.toFixed(0);\n"
+
+
+class QuestionTests(EngineCase):
+    def ask(self, reply) -> tuple[Review, list, list]:
+        fake, done = FakeModel(replies={"ask": reply if isinstance(reply, str) else json.dumps(reply)}), []
+        engine = self.engine(fake.complete)
+        engine.on_done = done.append
+        review = self.finish(pr_review(validators=[], diff=TICKS, question="Can two labels read the same?"), engine)
+        return review, fake.calls, done
+
+    def test_a_question_is_answered_from_the_code_and_nothing_else_happens(self):
+        review, calls, done = self.ask({"answer": "Yes: a 0.5 step rounds to whole numbers.", "references": [
+            {"file": "src/ticks.ts", "line": None, "evidence": "label = v.toFixed(0);"},
+            {"file": "src/ticks.ts", "line": 9, "evidence": "label = v.toFixed(1);"}]})  # not in the code
+        (key, content), = calls
+        self.assertEqual(key, "ask")
+        self.assertTrue(content.endswith("QUESTION: Can two labels read the same?"))
+        self.assertIn("+const step = 0.5;", content)
+        self.assertEqual(review.answer, {"text": "Yes: a 0.5 step rounds to whole numbers.", "error": None,
+                                         "references": [{"file": "src/ticks.ts", "line": 2,
+                                                         "evidence": "label = v.toFixed(0);"}],
+                                         "unverified": 1})
+        self.assertEqual((done, self.state.recent(), self.state.reviewed_sha("o/r#42")), ([], [], None))
+        kinds = [e["type"] for e in self.events.since(0)]
+        self.assertEqual(kinds, ["question_answered"])  # no review_started or review_done for the bot to post
+
+    def test_a_reply_that_isnt_json_is_reported_not_crashed_on(self):
+        review, _, _ = self.ask("not json")
+        self.assertEqual(review.status, "done")
+        self.assertIn("Expecting value", review.answer["error"])
+
+    def test_a_question_can_be_queued_without_validators(self):
+        engine = self.engine()
+        engine.submit(pr_review(validators=[], question="Why?"))
+        with self.assertRaises(ValueError):
+            engine.submit(pr_review(validators=[]))  # a review still needs at least one
 
 
 if __name__ == "__main__":
