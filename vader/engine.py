@@ -338,10 +338,7 @@ class Engine:
             try:
                 self._run(review)
             except Cancelled:
-                review.status, review.finished, review.current = "cancelled", time.time(), None
-                review.diff, review.context, review._parts, review._code = "", {}, [], {}
-                self.events.add("review_cancelled", review=review.summary(), by=review.cancelled_by,
-                                was_running=True)
+                self._finish(review, "cancelled", "review_cancelled", by=review.cancelled_by, was_running=True)
             except Exception as e:  # noqa: BLE001 - the worker must survive anything
                 log.exception("review %s crashed", review.id)
                 if review.question:
@@ -498,15 +495,15 @@ class Engine:
                   errors: list[str]) -> None:
         review.answer = {"text": "\n\n".join(texts), "references": refs[:10], "unverified": unverified,
                          "error": "; ".join(errors) or None}
-        review.status, review.finished, review.current = "done", time.time(), None
-        review.diff, review.context, review._parts, review._code = "", {}, [], {}
-        self.events.add("question_answered", review=review.summary())
+        self._finish(review, event="question_answered")
 
-    def _finish(self, review: Review) -> None:
-        review.status, review.finished = "done", time.time()
+    def _finish(self, review: Review, status: str = "done", event: str = "review_done", **data) -> None:
+        """End a review, an answered question, or a cancelled review: free its code and tell front-ends."""
+        review.status, review.finished, review.current = status, time.time(), None
         review.diff, review.context, review._parts, review._code = "", {}, [], {}  # free the code
-        self._mark_reviewed(review)  # also after a crash, so the poller doesn't requeue it
-        self.events.add("review_done", review=review.summary())
+        if status == "done" and not review.question:
+            self._mark_reviewed(review)  # also after a crash, so the poller doesn't requeue it
+        self.events.add(event, review=review.summary(), **data)
 
     def _mark_reviewed(self, review: Review) -> None:
         """Record the PR commit so the poller skips it (only reviews by all six validators count). A commit
