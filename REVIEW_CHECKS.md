@@ -1,107 +1,20 @@
 # What each validator checks
 
-A summary of `skills/*/SKILL.md`. The skill files are what the validators actually read, so when you
-change a skill, update this file too.
+Each validator follows its skill, `skills/<name>/SKILL.md`. That file is what the model reads, and it
+has the wording for every category, the severity rules, and what the validator leaves to the others.
+This page only names the categories, so it can't fall behind the skills; read the skill for the rest.
 
-Every validator returns findings with a `category` from its own table below and a `severity`:
-`critical` blocks the release, `high` holds it for a human, `medium` and `low` mean MINOR, and
-`info` is a note only.
+Every finding has a `category` from its validator's list and a `severity`: `critical` blocks the
+release, `high` holds it for a person, `medium` and `low` mean MINOR, and `info` is a note only.
 
-## :shield: Security (`skills/security-review`)
-
-| Category | Looks for |
-|---|---|
-| `authz` | A record read or changed by a user-supplied ID with no ownership check; endpoints with no authentication; permission checks only on the client |
-| `data-exposure` | Personal data, credentials, or internal IDs returned in responses or sent to third parties |
-| `secrets` | Keys, passwords, tokens, or connection strings in code or committed config |
-| `injection` | SQL or shell commands built by string concatenation from input; path traversal; unsafe deserialization |
-| `logging` | Secrets, tokens, personal data, or full request bodies written to logs |
-| `auth-mechanics` | TLS verification disabled, weak hashing, tokens not validated, credentials stored insecurely |
-
-- **Critical:** exploitable with no special access (unauthenticated access to sensitive data, injection on user input, a live secret committed).
-- **High:** exploitable by a logged-in user (other users' data, sensitive data sent to a third party or a log).
-- **Doesn't cover:** dependency CVEs (that's for scanners), and logic bugs with no security impact.
-
-## :dart: Correctness (`skills/correctness-review`)
-
-Checks that the PR matches its title, description, and ticket, and checks the logic itself.
-
-| Category | Looks for |
-|---|---|
-| `acceptance-criteria` | A ticket requirement not implemented, or implemented differently than written |
-| `claimed-not-done` | The description says something was done that the diff doesn't do (e.g. "added tests" with no test changes) |
-| `misleading` | The description contradicts the diff (e.g. "no behavior change" when behavior does change) |
-| `undeclared-change` | Config, schema, dependency, build, or deleted-code changes the description never mentions |
-| `weakened-check` | Tests deleted, skipped, or loosened, or validation removed, without saying so |
-| `logic` | Inverted conditions, wrong comparisons, off-by-one errors, the wrong variable, unreachable branches |
-| `edge-case` | Null, empty, duplicate, zero, negative, very large, or missing input |
-| `error-handling` | Swallowed errors; failures logged and then ignored; errors that lose context |
-| `concurrency` | Races, missing awaits, deadlocks, shared mutable state; event order (`change`/`blur` fires before the submit); values read after an `await` |
-| `resource` | Leaked connections, files, or handles; unbounded memory growth |
-| `data-integrity` | Partial writes, operations that go wrong if re-run, time zone mistakes, floats used for money |
-
-- **Critical:** corrupts or loses data, silently produces wrong results, or tests and checks were quietly weakened.
-- **High:** a requirement or claim isn't met, the description contradicts the diff, an undeclared risky change, or a crash on realistic input.
-- **No ticket:** adds one `info` finding.
-
-## :test_tube: QA (`skills/qa-review`)
-
-| Category | Looks for |
-|---|---|
-| `missing-tests` | New behavior, a new branch, or a bug fix with no test |
-| `untested-path` | Error paths, retries, and empty-input branches that no test exercises |
-| `weak-assertion` | No assertion; only `is not None`; asserting on a value the test's own mock returned |
-| `missing-edge-case` | Only the happy path is tested |
-| `flaky` | Depends on the current time, randomness, sleeps, real network calls, test order, or shared state |
-| `test-design` | Unclear names, one test checking unrelated things, mocking so heavy the test only tests the mock |
-
-- **Critical:** a test asserts a wrong expected value, which locks the bug in as correct.
-- **High:** core behavior has no test, a bug fix has no regression test, or a test can't fail.
-- **No tests for that kind of code at all** (per the `TESTS:` line): reported once, at `medium` at most, with the smallest next step suggested rather than new test infrastructure.
-
-## :building_construction: Architecture (`skills/architecture-review`)
-
-| Category | Looks for |
-|---|---|
-| `consistency` | Does something differently from the surrounding code |
-| `layering` | Data access in UI or request handlers; business logic in views; a lower layer depending on a higher one |
-| `coupling` | A hard dependency on a concrete class or service where an abstraction would keep parts independent |
-| `duplication` | Rebuilds logic that already appears elsewhere in the diff |
-| `config` | URLs, names, limits, or IDs hardcoded instead of read from configuration |
-| `api-design` | Inconsistent endpoint or function shapes; internal models leaking out through a public interface; a public surface bigger than needed |
-
-- **High:** a structural problem that will be costly to undo once other code depends on it.
-- **Critical:** rare; only when the change will break other parts of the system.
-- **Doesn't cover:** formatting (linters handle it), and hardcoded secrets (security handles them).
-
-## :scales: Compliance (`skills/compliance-review`)
-
-| Category | Looks for |
-|---|---|
-| `data-egress` | Data sent to a new third-party service, API, or hosted tool, and what that data contains |
-| `personal-data` | New personal fields collected, stored, exposed, or copied to new places |
-| `audit-trail` | Important records changed with no record of who changed what and when |
-| `license` | Code copied in with a license header, or from a copyleft source |
-| `retention` | Records deleted or overwritten that may need to be kept; bulk changes with no backup |
-
-- **Critical:** personal or confidential data sent to a third party with no sign it's intended.
-- **High:** no audit trail on important records, copyleft code copied in, or data deleted with no backup.
-- **Laws:** doesn't cite specific laws unless the code or ticket names them.
-
-## :zap: Performance (`skills/performance-review`)
-
-| Category | Looks for |
-|---|---|
-| `n-plus-one` | A database query or API call inside a loop over records |
-| `memory` | Loading a whole table or file before filtering; no batching on large data |
-| `io-pattern` | Independent network or disk calls made one at a time; unlimited concurrency against a rate-limited service |
-| `query` | Filtering or sorting in code instead of the database; unused columns or rows fetched; missing pagination |
-| `caching` | The same expensive lookup repeated within one run |
-| `algorithm` | Nested loops over large collections where a lookup table would work |
-
-- **Volume:** every finding must be tied to a data volume; a loop over 5 items isn't a problem.
-- **Critical:** a job or request will time out or fail at realistic volume.
-- **High:** a query in a loop, or a full-table load, on a path with thousands of records or more.
+| Validator | Skill | Categories |
+|---|---|---|
+| :shield: Security | `security-review` | `authz`, `data-exposure`, `secrets`, `injection`, `logging`, `auth-mechanics` |
+| :dart: Correctness | `correctness-review` | `acceptance-criteria`, `claimed-not-done`, `misleading`, `undeclared-change`, `weakened-check`, `logic`, `edge-case`, `error-handling`, `concurrency`, `resource`, `data-integrity` |
+| :test_tube: QA | `qa-review` | `missing-tests`, `untested-path`, `weak-assertion`, `missing-edge-case`, `flaky`, `test-design` |
+| :building_construction: Architecture | `architecture-review` | `consistency`, `layering`, `coupling`, `duplication`, `config`, `api-design` |
+| :scales: Compliance | `compliance-review` | `data-egress`, `personal-data`, `audit-trail`, `license`, `retention` |
+| :zap: Performance | `performance-review` | `n-plus-one`, `memory`, `io-pattern`, `query`, `caching`, `algorithm` |
 
 ## API calls
 
@@ -126,6 +39,8 @@ Checks on code that calls an external API are spread across validators:
 
 ## Rules every validator follows
 
+These come from the prompt every validator shares (`SYSTEM` in `vader/llm.py`), not from a skill.
+
 - An empty findings list is a good answer; at most 10 findings, keeping the most serious.
 - Only issues in changed code (or existing code the change newly makes reachable or alters).
 - `evidence` must quote the code exactly. A finding whose quote isn't in the diff, the full files, or the PR text is dropped.
@@ -147,7 +62,8 @@ Checks on code that calls an external API are spread across validators:
 
 ## Benchmark cases
 
-`bench_cases.yaml` has one planted bug per validator, run with `bench.py`:
+`bench_cases.yaml` holds cases with one planted bug each, and clean cases that should get no findings,
+run with `bench.py`. A sample:
 
 | Case | Validator | Expected category |
 |---|---|---|

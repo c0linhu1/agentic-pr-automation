@@ -147,7 +147,8 @@ DIFF:
 | MINOR | only medium/low findings, or CI failed with nothing worse |
 | PASS | nothing above info, and every validator succeeded; the PR is then merged (see below) |
 
-MINOR, HOLD, and BLOCK are never merged automatically; they're left for a person.
+MINOR, HOLD, and BLOCK are never merged automatically; they're left for a person, who can merge one
+from Slack with `/vader merge` after reading what the review found.
 
 ## Auto-merge
 
@@ -384,7 +385,7 @@ vader/       service.py (API)  engine.py (queue)  agents.py (validators)  models
              diffs.py (splitting a diff into parts)  skips.py (files left out, and which skips are safe)
              llm.py  skill_loader.py  config.py
 slack_bot/   bot.py  vader_client.py  fmt.py  manifest.yaml (gitignored)
-skills/      the six SKILL.md files (generic; gitignored)
+skills/      the six SKILL.md files the validators follow
 models.yaml  bench.py  bench_cases.yaml  start.ps1  tests/
 ```
 

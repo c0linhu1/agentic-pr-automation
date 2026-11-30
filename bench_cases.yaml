@@ -853,3 +853,65 @@ cases:
       +def next_billing_date(last_billed: date) -> date:
       +    """The next date this subscription is billed: one month after the last bill."""
       +    return last_billed + relativedelta(months=1)
+
+  # Held out. A range of 20 to 21.5 gives a step of 0.5, and the whole-number labels read 20 20 21 22
+  # (or 20 21 21 22): two ticks show the same text.
+  - name: axis-labels-round-to-the-same-text
+    validator: correctness
+    expect: [logic, edge-case]
+    expect_words: ["duplicate", "same label", "same text", "twice", "repeated", "identical", "one decimal",
+                   "decimal place", "0.5"]
+    input: |
+      TITLE: Add a temperature chart to the sensor page
+      DESCRIPTION: Plots the last 24 hours of readings with a labelled y axis.
+      DIFF:
+      --- a/web/src/chart/ticks.ts
+      +++ b/web/src/chart/ticks.ts
+      @@ -0,0 +1,10 @@
+      +// Evenly spaced axis values on a 1, 2, 2.5 or 5 step, about `target` of them across [min, max].
+      +export function axisTicks(min: number, max: number, target = 4): number[] {
+      +  const raw = (max - min) / target;
+      +  const magnitude = 10 ** Math.floor(Math.log10(raw));
+      +  const step = [1, 2, 2.5, 5, 10].map((m) => m * magnitude).find((s) => s >= raw) ?? raw;
+      +  const ticks: number[] = [];
+      +  for (let t = Math.ceil(min / step) * step; t <= max + step * 1e-9; t += step) ticks.push(Number(t.toFixed(10)));
+      +  return ticks;
+      +}
+      --- a/web/src/chart/temperatureChart.ts
+      +++ b/web/src/chart/temperatureChart.ts
+      @@ -0,0 +1,14 @@
+      +import { axisTicks } from "./ticks";
+      +
+      +export function yAxisLabels(readings: number[]): { value: number; label: string }[] {
+      +  const lo = Math.min(...readings);
+      +  const hi = Math.max(...readings);
+      +  return axisTicks(lo, hi).map((value) => ({ value, label: `${value.toFixed(0)} °C` }));
+      +}
+
+  # Clean for QA: the test checks `displayName` but not `sortName`. Both are the same `name` value, so
+  # one can't be wrong while the other is right; a gap above info is a false alarm.
+  - name: clean-test-checks-one-of-two-fields-from-one-source
+    validator: qa
+    expect: []
+    input: |
+      TITLE: Return the customer's name in the profile API
+      DIFF:
+      --- a/src/profile/api.py
+      +++ b/src/profile/api.py
+      @@ -10,6 +10,9 @@ def profile(customer_id: int) -> dict:
+           customer = repo.get(customer_id)
+      +    name = format_name(customer.first_name, customer.last_name)
+           return {
+               "id": customer.id,
+      +        "displayName": name,
+      +        "sortName": name,
+           }
+      --- a/tests/profile/test_api.py
+      +++ b/tests/profile/test_api.py
+      @@ -20,3 +20,8 @@ def test_profile_returns_the_id(client, customer):
+           assert client.get(f"/profile/{customer.id}").json()["id"] == customer.id
+      +
+      +
+      +def test_profile_returns_the_name(client, customer_named_ada_lovelace):
+      +    body = client.get(f"/profile/{customer_named_ada_lovelace.id}").json()
+      +    assert body["displayName"] == "Ada Lovelace"
